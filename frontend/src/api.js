@@ -7,12 +7,12 @@ import axios from 'axios';
  * 2. Di Local Development (Vite): Menggunakan dev proxy '/api' yang mengarah ke http://localhost:3001
  * 3. Kustom (opsional): Mengambil nilai VITE_API_URL jika didefinisikan di environment.
  */
-export const API_BASE_URL = import.meta.env.VITE_API_URL || '/api';
+export const API_BASE_URL =
+  import.meta.env.VITE_API_URL || import.meta.env.VITE_API_BASE_URL || '/api';
 
 // Alamat server Azure VM (atau localhost saat development offline)
-export const SERVER_BASE_URL = import.meta.env.VITE_SERVER_URL || (
-  import.meta.env.DEV ? 'http://localhost:3001' : 'http://70.153.24.132:3001'
-);
+export const SERVER_BASE_URL =
+  import.meta.env.VITE_SERVER_URL || new URL(API_BASE_URL, window.location.origin).origin;
 
 export const baseURL = SERVER_BASE_URL;
 
@@ -21,8 +21,8 @@ const api = axios.create({
   baseURL: API_BASE_URL,
   timeout: 30000, // Timeout 30 detik untuk upload foto / export excel
   headers: {
-    'Accept': 'application/json',
-  },
+    Accept: 'application/json'
+  }
 });
 
 // Response Interceptor untuk standarisasi format error
@@ -32,15 +32,18 @@ api.interceptors.response.use(
     let friendlyMessage = 'Terjadi kesalahan pada sistem.';
 
     if (error.code === 'ECONNABORTED') {
-      friendlyMessage = 'Koneksi ke server timeout (waktu habis). Periksa jaringan Anda.';
+      friendlyMessage =
+        'Server belum merespons. Periksa koneksi dan lihat rekap sebelum mengirim ulang.';
     } else if (error.response) {
       const status = error.response.status;
       const data = error.response.data;
 
       if (status === 502 || status === 503 || status === 504) {
-        friendlyMessage = 'Server backend Azure sedang offline atau tidak dapat dijangkau (502 Bad Gateway). Pastikan VM Azure dan service PM2 menyala.';
-      } else if (typeof data === 'string') {
-        friendlyMessage = data;
+        friendlyMessage =
+          data?.error?.message ||
+          (typeof data?.error === 'string'
+            ? data.error
+            : 'Server belum dapat dihubungi. Coba lagi sebentar.');
       } else if (typeof data?.error === 'string') {
         friendlyMessage = data.error;
       } else if (typeof data?.error?.message === 'string') {
@@ -48,12 +51,13 @@ api.interceptors.response.use(
       } else if (typeof data?.message === 'string') {
         friendlyMessage = data.message;
       } else {
-        friendlyMessage = `Server merespons dengan kode error ${status}.`;
+        friendlyMessage = 'Permintaan belum berhasil. Coba lagi sebentar.';
       }
     } else if (error.request) {
-      friendlyMessage = 'Tidak dapat terhubung ke server backend. Pastikan server aktif dan koneksi internet stabil.';
+      friendlyMessage = 'Koneksi terputus. Periksa jaringan, lalu coba lagi.';
     } else {
-      friendlyMessage = typeof error.message === 'string' ? error.message : 'Terjadi kendala yang tidak terduga.';
+      friendlyMessage =
+        typeof error.message === 'string' ? error.message : 'Terjadi kendala yang tidak terduga.';
     }
 
     // Pastikan error.friendlyMessage dan error.message selalu bertipe string aman
@@ -68,8 +72,8 @@ api.interceptors.response.use(
  * Ambil daftar semua laporan (bisa filter rentang tanggal)
  * @param {Object} params - { startDate, endDate }
  */
-export const getReports = async (params = {}) => {
-  const response = await api.get('/reports', { params });
+export const getReports = async (params = {}, signal) => {
+  const response = await api.get('/reports', { params, signal });
   return response.data;
 };
 
@@ -80,8 +84,8 @@ export const getReports = async (params = {}) => {
 export const createReport = async (formData) => {
   const response = await api.post('/reports', formData, {
     headers: {
-      'Content-Type': 'multipart/form-data',
-    },
+      'Content-Type': 'multipart/form-data'
+    }
   });
   return response.data;
 };
@@ -108,8 +112,8 @@ export const getReportById = async (id) => {
  * Hapus data laporan berdasarkan ID (khusus otorisasi admin)
  * @param {number|string} id - ID laporan
  */
-export const deleteReport = async (id) => {
-  const response = await api.delete(`/reports/${id}`);
+export const deleteReport = async (id, pin) => {
+  const response = await api.delete(`/reports/${id}`, { headers: { 'X-Admin-Pin': pin } });
   return response.data;
 };
 
@@ -128,7 +132,7 @@ export const seedSampleReports = async () => {
 export const exportReportsToExcel = async (params = {}) => {
   const response = await api.get('/reports/export', {
     params,
-    responseType: 'blob',
+    responseType: 'blob'
   });
   return response.data;
 };
@@ -138,8 +142,8 @@ export const exportReportsToExcel = async (params = {}) => {
  */
 export const checkServerHealth = async () => {
   try {
-    const response = await api.get('/reports?limit=1');
-    return { ok: true, data: response.data };
+    const response = await api.get('/health', { timeout: 6000 });
+    return { ok: response.data?.status === 'online' };
   } catch (err) {
     return { ok: false, error: err.message };
   }

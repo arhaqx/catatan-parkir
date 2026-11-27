@@ -29,7 +29,7 @@
     },
     "photo_status": {
       "type": "string",
-      "enum": ["VERIFIED", "DUPLICATE", "PENDING", "NO_PHOTO"],
+      "enum": ["valid", "duplicate", "pending", "no_photo", "unverified"],
       "description": "Status verifikasi perceptual hash foto bukti"
     }
   },

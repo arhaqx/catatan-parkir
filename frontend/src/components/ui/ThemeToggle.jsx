@@ -1,29 +1,48 @@
-import React from 'react';
+import { useLayoutEffect, useState } from 'react';
 import { Sun, Moon } from 'lucide-react';
-import { useTheme } from '../../context/ThemeContext';
 
-export const ThemeToggle = ({ className = '', size = 'md' }) => {
-  const { theme, toggleTheme, isDark } = useTheme();
-
+export default function ThemeToggle() {
+  const [preference, setPreference] = useState(() => {
+    try {
+      const saved = window.localStorage.getItem('cp_theme');
+      if (saved === 'dark' || saved === 'light') return saved;
+    } catch {
+      /* Storage can be unavailable in private browsing. */
+    }
+    return null;
+  });
+  const [systemDark, setSystemDark] = useState(
+    () => window.matchMedia('(prefers-color-scheme: dark)').matches
+  );
+  const isDark = preference ? preference === 'dark' : systemDark;
+  useLayoutEffect(() => {
+    const query = window.matchMedia('(prefers-color-scheme: dark)');
+    const update = (e) => setSystemDark(e.matches);
+    query.addEventListener('change', update);
+    return () => query.removeEventListener('change', update);
+  }, []);
+  useLayoutEffect(() => {
+    document.documentElement.classList.toggle('dark', isDark);
+  }, [isDark]);
+  function toggleTheme() {
+    const next = isDark ? 'light' : 'dark';
+    setPreference(next);
+    try {
+      window.localStorage.setItem('cp_theme', next);
+    } catch {
+      /* Keep the choice for this session. */
+    }
+  }
+  const label = isDark ? 'Gunakan tema terang' : 'Gunakan tema gelap';
   return (
     <button
       type="button"
+      className="icon-button theme-button"
+      aria-label={label}
+      title={label}
       onClick={toggleTheme}
-      className={`relative inline-flex items-center justify-center p-2 rounded-full transition-all duration-200 active:scale-90 border cursor-pointer ${
-        isDark
-          ? 'bg-m3-surface-high hover:bg-m3-surface-highest text-amber-300 border-white/10 hover:border-amber-400/30'
-          : 'bg-white hover:bg-slate-100 text-slate-700 border-slate-200 shadow-xs hover:border-blue-300'
-      } ${className}`}
-      title={isDark ? 'Ganti ke Mode Terang (Light)' : 'Ganti ke Mode Gelap (Dark)'}
-      aria-label="Toggle theme"
     >
-      {isDark ? (
-        <Sun className={size === 'sm' ? 'w-3.5 h-3.5' : 'w-4 h-4'} />
-      ) : (
-        <Moon className={size === 'sm' ? 'w-3.5 h-3.5' : 'w-4 h-4'} />
-      )}
+      {isDark ? <Sun /> : <Moon />}
     </button>
   );
-};
-
-export default ThemeToggle;
+}

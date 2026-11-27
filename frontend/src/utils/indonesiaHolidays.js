@@ -124,7 +124,7 @@ const FIXED_ANNUAL_HOLIDAYS = {
 let dynamicHolidays = { ...BASE_HOLIDAYS };
 
 // Load cache from localStorage if available (browser environment)
-if (typeof window !== 'undefined' && window.localStorage) {
+if (typeof window !== 'undefined') {
   try {
     const cached = localStorage.getItem('id_holidays_cache');
     if (cached) {

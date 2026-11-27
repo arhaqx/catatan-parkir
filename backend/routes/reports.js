@@ -7,6 +7,11 @@ const router = express.Router();
 const multer = require('multer');
 const cloudinary = require('cloudinary').v2;
 const streamifier = require('streamifier');
+const { randomUUID } = require('node:crypto');
+const { promisify } = require('node:util');
+const { mkdir, unlink, writeFile } = require('node:fs/promises');
+const path = require('node:path');
+const sharp = require('sharp');
 const db = require('../database');
 const exceljs = require('exceljs');
 const { format, subDays, getDay } = require('date-fns');
@@ -14,9 +19,13 @@ const { id } = require('date-fns/locale');
 const { getHolidayInfo } = require('../utils/indonesiaHolidays');
 const { processPhotoAuthenticity, backfillOldPhotos } = require('../utils/photoVerification');
 const PARKING_CONFIG = require('../constants/parkingConfig');
+const { validateReportPayload } = require('../utils/validators');
+const { uploadDir, pathForManagedPhoto } = require('../utils/localPhotos');
+const getRow = promisify(db.get.bind(db));
 
 // Jalankan backfill hash untuk foto lama saat modul dimuat
-backfillOldPhotos(db);
+db.ready.then(() => backfillOldPhotos(db)).catch(error => console.error('Gagal menyiapkan database:', error));
+router.use((req, res, next) => db.ready.then(() => next(), next));
 
 // Konfigurasi Cloudinary dari file .env
 cloudinary.config({
@@ -54,39 +63,48 @@ const uploadToCloudinary = (fileBuffer) => {
     });
 };
 
-// POST /api/reports - Create a new report (Uploads photo to Cloudinary)
+// POST /api/reports - Simpan laporan dengan catatan dan foto lapangan
 router.post('/', upload.single('photo'), async (req, res) => {
-    const { date, total_motorcycles, notes, officer_name } = req.body;
-    
-    if (!date || total_motorcycles === undefined || total_motorcycles === '') {
-        return res.status(400).json({ error: 'Date dan total_motorcycles wajib diisi' });
-    }
+    const payload = validateReportPayload(req.body);
+    if (!payload.isValid) return res.status(400).json({ error: payload.error });
+    const photo = req.file?.buffer;
+    if (!photo?.length) return res.status(400).json({ error: 'Tambahkan foto lapangan.' });
 
-    const motorcycles = parseInt(total_motorcycles, 10);
+    const { date, total_motorcycles: motorcycles, notes, officer_name: assignedOfficer } = payload.sanitized;
     const total_revenue = motorcycles * PARKING_CONFIG.RATE_PER_MOTORCYCLE;
-    const assignedOfficer = (officer_name && String(officer_name).trim()) ? String(officer_name).trim() : PARKING_CONFIG.DEFAULT_OFFICER_NAME;
-    let photo_path = null;
+    let photo_path;
+    let localFile;
 
-    // Jika ada file foto yang diunggah
-    if (req.file) {
-        try {
-            if (process.env.CLOUDINARY_CLOUD_NAME) {
-                // Upload langsung ke Cloudinary
-                const cloudResult = await uploadToCloudinary(req.file.buffer);
-                photo_path = cloudResult.secure_url;
+    try {
+        if (process.env.CLOUDINARY_CLOUD_NAME) {
+            const cloudResult = await uploadToCloudinary(photo);
+            if (!cloudResult?.secure_url) throw new Error('Cloudinary tidak mengembalikan tautan foto.');
+            photo_path = cloudResult.secure_url;
+        } else {
+            let image;
+            try {
+                image = await sharp(photo).rotate().webp({ quality: 82 }).toBuffer();
+            } catch {
+                return res.status(400).json({ error: 'Foto tidak dapat dibaca. Pilih foto JPG, PNG, atau WebP.' });
             }
-        } catch (uploadError) {
-            console.error('Cloudinary upload error:', uploadError);
-            return res.status(500).json({ error: 'Gagal mengunggah foto ke Cloudinary: ' + uploadError.message });
+            const filename = randomUUID() + '.webp';
+            await mkdir(uploadDir, { recursive: true });
+            localFile = path.join(uploadDir, filename);
+            await writeFile(localFile, image, { flag: 'wx' });
+            photo_path = '/uploads/' + filename;
         }
+    } catch (uploadError) {
+        console.error('Gagal menyimpan foto:', uploadError);
+        return res.status(503).json({ error: 'Foto belum tersimpan. Coba kirim laporan lagi.' });
     }
 
-    const initial_photo_status = req.file ? 'pending' : 'no_photo';
+    const initial_photo_status = 'pending';
     const sql = `INSERT INTO reports (date, total_motorcycles, total_revenue, notes, photo_path, officer_name, photo_status) VALUES (?, ?, ?, ?, ?, ?, ?)`;
-    const params = [date, motorcycles, total_revenue, notes || null, photo_path, assignedOfficer, initial_photo_status];
+    const params = [date, motorcycles, total_revenue, notes, photo_path, assignedOfficer, initial_photo_status];
 
     db.run(sql, params, function(err) {
         if (err) {
+            if (localFile) unlink(localFile).catch(console.error);
             console.error('Error inserting report:', err);
             return res.status(500).json({ error: 'Gagal menyimpan laporan ke database' });
         }
@@ -103,9 +121,7 @@ router.post('/', upload.single('photo'), async (req, res) => {
         });
 
         // Jalankan verifikasi keaslian foto secara asinkron di latar belakang
-        if (req.file && req.file.buffer) {
-            processPhotoAuthenticity(newReportId, req.file.buffer, db);
-        }
+        processPhotoAuthenticity(newReportId, photo, db);
     });
 });
 
@@ -202,31 +218,22 @@ router.get('/summary', (req, res) => {
     });
 });
 
-// GET /api/reports/:id - Get a single report entry by ID
-router.get('/:id', (req, res) => {
-    const { id } = req.params;
-    db.get(`SELECT * FROM reports WHERE id = ?`, [id], (err, row) => {
-        if (err) {
-            console.error('Error fetching report detail:', err);
-            return res.status(500).json({ error: 'Failed to fetch report detail' });
-        }
-        if (!row) {
-            return res.status(404).json({ error: `Laporan dengan ID ${id} tidak ditemukan` });
-        }
-        res.json(row);
-    });
-});
-
 // DELETE /api/reports/:id - Delete a report entry
-router.delete('/:id', (req, res) => {
+router.delete('/:id', async (req, res) => {
+    if (req.get('X-Admin-Pin') !== (process.env.ADMIN_PIN || '1312')) {
+        return res.status(403).json({ error: 'PIN admin salah. Periksa PIN lalu coba lagi.' });
+    }
     const { id } = req.params;
-    db.run(`DELETE FROM reports WHERE id = ?`, [id], function(err) {
-        if (err) {
-            console.error('Error deleting report:', err);
-            return res.status(500).json({ error: 'Failed to delete report' });
-        }
-        res.json({ success: true, deletedId: id });
-    });
+    const deleted = await getRow('DELETE FROM reports WHERE id = ? RETURNING photo_path', [id]);
+    if (!deleted) return res.status(404).json({ error: 'Laporan sudah tidak tersedia.' });
+    const file = pathForManagedPhoto(deleted.photo_path);
+    if (file) {
+        const other = await getRow('SELECT id FROM reports WHERE photo_path = ? LIMIT 1', [deleted.photo_path]);
+        if (!other) await unlink(file).catch(error => {
+            if (error.code !== 'ENOENT') console.error('Gagal membersihkan foto lokal:', error);
+        });
+    }
+    res.json({ success: true, deletedId: id });
 });
 
 // POST /api/reports/seed - Seed sample data for quick testing/demo
@@ -243,25 +250,15 @@ router.post('/seed', (req, res) => {
     ];
 
     const today = new Date();
-    let inserted = 0;
-
-    sampleCounts.forEach((count, index) => {
-        const dateStr = format(subDays(today, 6 - index), 'yyyy-MM-dd');
-        const revenue = count * 3000;
-        const notes = notesList[index];
-
-        db.run(
-            `INSERT INTO reports (date, total_motorcycles, total_revenue, notes, photo_path, officer_name) VALUES (?, ?, ?, ?, NULL, 'Ucup')`,
-            [dateStr, count, revenue, notes],
-            (err) => {
-                if (!err) inserted++;
-            }
-        );
+    const values = sampleCounts.map(() => "(?, ?, ?, ?, 'Ucup', 'no_photo')").join(', ');
+    const params = sampleCounts.flatMap((count, index) => [
+        format(subDays(today, 6 - index), 'yyyy-MM-dd'), count,
+        count * PARKING_CONFIG.RATE_PER_MOTORCYCLE, notesList[index]
+    ]);
+    db.run('INSERT INTO reports (date, total_motorcycles, total_revenue, notes, officer_name, photo_status) VALUES ' + values, params, function(err) {
+        if (err) return res.status(500).json({ error: 'Data contoh belum tersimpan.' });
+        res.json({ message: this.changes + ' laporan contoh ditambahkan.' });
     });
-
-    setTimeout(() => {
-        res.json({ message: `Sample data berhasil di-generate (${inserted} data)!` });
-    }, 200);
 });
 
 // GET /api/reports/export - Export reports to Excel
@@ -314,17 +311,17 @@ router.get('/export', async (req, res) => {
         worksheet.getRow(1).fill = {
             type: 'pattern',
             pattern: 'solid',
-            fgColor: { argb: 'FF1A73E8' } // Google Blue
+            fgColor: { argb: 'FF285B42' }
         };
 
         rows.forEach((row, idx) => {
             const count = row.total_motorcycles || 0;
-            const standardCap = 90;
+            const standardCap = PARKING_CONFIG.STANDARD_CAPACITY;
             const isOver = count > standardCap;
             const extra = Math.max(0, count - standardCap);
-            const statusStr = isOver ? `⚠️ Overload (+${extra} Motor)` : `Normal (${Math.round((count / standardCap) * 100)}%)`;
+            const statusStr = isOver ? `Di atas standar (+${extra} motor)` : `Normal (${Math.round((count / standardCap) * 100)}%)`;
 
-            let shiftLabel = '🏢 Reguler';
+            let shiftLabel = 'Shift reguler';
             let formattedDate = row.date;
             try {
                 const d = new Date(row.date + 'T00:00:00');
@@ -332,26 +329,30 @@ router.get('/export', async (req, res) => {
                 const holiday = getHolidayInfo(row.date);
 
                 if (holiday) {
-                    shiftLabel = `🔴 Libur: ${holiday.name}`;
+                    shiftLabel = (holiday.isJointLeave || holiday.type === 'joint_leave' ? 'Cuti bersama · ' : 'Libur nasional · ') + holiday.name;
                 } else if (dayNum === 6) {
-                    shiftLabel = '⚡ Lembur Sabtu';
+                    shiftLabel = 'Lembur Sabtu';
                 } else if (dayNum === 0) {
-                    shiftLabel = '🛑 Libur Minggu';
+                    shiftLabel = 'Libur Minggu';
                 }
                 formattedDate = format(d, 'EEEE, dd/MM/yyyy', { locale: id });
             } catch (err) {
                 // fallback
             }
 
-            let authStr = '➖ Tanpa Foto';
+            let authStr = row.photo_path && row.photo_path !== '-' ? 'Belum terverifikasi' : 'Tanpa foto';
             if (row.photo_status === 'valid') {
-                authStr = '✅ Asli (Valid)';
+                authStr = 'Tidak ada kemiripan terdeteksi';
             } else if (row.photo_status === 'duplicate') {
-                authStr = `❌ Duplikat (Mirip #${row.duplicate_with_id || '-'} tgl ${row.duplicate_date || '-'})`;
+                authStr = `Mirip laporan #${row.duplicate_with_id || '-'} · ${row.duplicate_date || '-'}`;
             } else if (row.photo_status === 'pending') {
-                authStr = '⏳ Sedang Diverifikasi';
+                authStr = 'Sedang diperiksa';
             }
 
+            let photoLink = row.photo_path;
+            if (pathForManagedPhoto(photoLink)) {
+                photoLink = new URL('/api' + photoLink, req.protocol + '://' + req.get('host')).href;
+            }
             worksheet.addRow({
                 no: idx + 1,
                 id: row.id,
@@ -360,10 +361,10 @@ router.get('/export', async (req, res) => {
                 officer_name: row.officer_name || 'Ucup',
                 total_motorcycles: count,
                 status_capacity: statusStr,
-                rate: 3000,
+                rate: PARKING_CONFIG.RATE_PER_MOTORCYCLE,
                 total_revenue: row.total_revenue,
                 notes: row.notes || '-',
-                photo_path: row.photo_path || '-',
+                photo_path: /^https?:\/\//i.test(photoLink) ? { text: 'Buka foto', hyperlink: photoLink } : photoLink || '-',
                 photo_authenticity: authStr,
                 created_at: row.created_at
             });
@@ -375,6 +376,22 @@ router.get('/export', async (req, res) => {
         await workbook.xlsx.write(res);
         res.end();
     });
+});
+
+// Register the detail route after named routes such as /export and /summary.
+router.get('/:id', (req, res) => {
+    db.get('SELECT * FROM reports WHERE id = ?', [req.params.id], (err, row) => {
+        if (err) return res.status(500).json({ error: 'Gagal memuat detail laporan.' });
+        if (!row) return res.status(404).json({ error: 'Laporan tidak ditemukan.' });
+        res.json(row);
+    });
+});
+
+router.use((error, req, res, next) => {
+    if (error instanceof multer.MulterError && error.code === 'LIMIT_FILE_SIZE') {
+        return res.status(413).json({ error: 'Ukuran foto maksimal 10 MB.' });
+    }
+    next(error);
 });
 
 module.exports = router;

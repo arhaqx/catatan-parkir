@@ -5,6 +5,10 @@
  */
 
 const sharp = require('sharp');
+const { promisify } = require('node:util');
+const { readFile } = require('node:fs/promises');
+const { pathForManagedPhoto } = require('./localPhotos');
+const { DHASH_SIMILARITY_THRESHOLD } = require('../constants/parkingConfig');
 
 /**
  * Menghitung dHash (difference hash) 64-bit dari buffer gambar.
@@ -53,129 +57,67 @@ function hammingDistance(hashA, hashB) {
     return dist;
 }
 
-/**
- * Menjalankan verifikasi keaslian foto secara asinkron di latar belakang.
- * Membandingkan sidik jari visual foto baru dengan seluruh riwayat foto di database.
- * @param {number} reportId ID laporan yang baru dibuat
- * @param {Buffer} imageBuffer Buffer file foto dari memory
- * @param {object} db Objek database SQLite
- */
-async function processPhotoAuthenticity(reportId, imageBuffer, db) {
-    if (!reportId || !imageBuffer || !db) return;
+// Database reads and writes for successive uploads must see the preceding hash.
+let verification = Promise.resolve();
 
-    try {
-        // 1. Hitung hash visual untuk foto baru
-        const newHash = await calculateDHash(imageBuffer);
+function processPhotoAuthenticity(reportId, imageBuffer, db) {
+    if (!reportId || !imageBuffer || !db) return Promise.resolve();
+    const run = promisify(db.run.bind(db));
+    const all = promisify(db.all.bind(db));
 
-        if (!newHash) {
-            // Jika decoding gambar gagal, set status valid agar laporan tidak macet
-            db.run(`UPDATE reports SET photo_status = 'valid' WHERE id = ?`, [reportId]);
+    verification = verification.then(async () => {
+        const hash = await calculateDHash(imageBuffer);
+        if (!hash) {
+            await run("UPDATE reports SET photo_status = 'unverified' WHERE id = ?", [reportId]);
             return;
         }
-
-        // 2. Ambil seluruh riwayat foto sebelumnya yang sudah memiliki hash
-        const query = `
-            SELECT id, date, officer_name, image_hash, photo_path 
-            FROM reports 
-            WHERE id != ? AND image_hash IS NOT NULL AND image_hash != ''
-        `;
-
-        db.all(query, [reportId], (err, rows) => {
-            if (err) {
-                console.error('Error querying existing hashes:', err);
-                db.run(`UPDATE reports SET image_hash = ?, photo_status = 'valid' WHERE id = ?`, [newHash, reportId]);
-                return;
+        const earlier = await all(
+            "SELECT id, date, image_hash FROM reports WHERE id < ? AND image_hash IS NOT NULL ORDER BY id",
+            [reportId]
+        );
+        let match = null;
+        let closest = DHASH_SIMILARITY_THRESHOLD + 1;
+        for (const row of earlier) {
+            const distance = hammingDistance(hash, row.image_hash);
+            if (distance < closest) {
+                closest = distance;
+                match = row;
             }
+        }
+        await run(
+            'UPDATE reports SET image_hash = ?, photo_status = ?, duplicate_with_id = ?, duplicate_date = ? WHERE id = ?',
+            [hash, match ? 'duplicate' : 'valid', match?.id ?? null, match?.date ?? null, reportId]
+        );
+    }).catch(async error => {
+        console.error('Gagal membandingkan foto:', error);
+        await run("UPDATE reports SET photo_status = 'unverified' WHERE id = ?", [reportId]).catch(console.error);
+    });
+    return verification;
+}
 
-            let isDuplicate = false;
-            let matchedReport = null;
-            let closestDistance = 64;
-
-            // Ambang batas kemiripan (threshold distance <= 6 dari 64 bit = kemiripan visual >= 90.6%)
-            const SIMILARITY_THRESHOLD = 6;
-
-            for (const row of rows) {
-                const dist = hammingDistance(newHash, row.image_hash);
-                if (dist <= SIMILARITY_THRESHOLD && dist < closestDistance) {
-                    closestDistance = dist;
-                    isDuplicate = true;
-                    matchedReport = row;
-                }
-            }
-
-            if (isDuplicate && matchedReport) {
-                console.log(`[PhotoAudit] Report #${reportId} TERDETEKSI DUPLIKAT dengan Report #${matchedReport.id} (${matchedReport.date})! Distance: ${closestDistance}`);
-                db.run(
-                    `UPDATE reports 
-                     SET image_hash = ?, photo_status = 'duplicate', duplicate_with_id = ?, duplicate_date = ? 
-                     WHERE id = ?`,
-                    [newHash, matchedReport.id, matchedReport.date, reportId],
-                    (updateErr) => {
-                        if (updateErr) console.error('Error updating duplicate status:', updateErr);
-                    }
-                );
+async function backfillOldPhotos(db) {
+    const all = promisify(db.all.bind(db));
+    const rows = await all(`SELECT id, photo_path FROM reports
+        WHERE (image_hash IS NULL OR image_hash = '') AND photo_path IS NOT NULL AND photo_path NOT IN ('', '-')
+        ORDER BY id LIMIT 20`);
+    for (const row of rows) {
+        try {
+            const file = pathForManagedPhoto(row.photo_path);
+            let buffer;
+            if (file) {
+                buffer = await readFile(file);
+            } else if (/^https?:\/\//i.test(row.photo_path)) {
+                const response = await fetch(row.photo_path, { signal: AbortSignal.timeout(10000) });
+                if (!response.ok) continue;
+                buffer = Buffer.from(await response.arrayBuffer());
             } else {
-                console.log(`[PhotoAudit] Report #${reportId} foto terverifikasi VALID/ASLI.`);
-                db.run(
-                    `UPDATE reports 
-                     SET image_hash = ?, photo_status = 'valid', duplicate_with_id = NULL, duplicate_date = NULL 
-                     WHERE id = ?`,
-                    [newHash, reportId],
-                    (updateErr) => {
-                        if (updateErr) console.error('Error updating valid status:', updateErr);
-                    }
-                );
+                continue;
             }
-        });
-    } catch (error) {
-        console.error('Fatal error in processPhotoAuthenticity:', error);
-        db.run(`UPDATE reports SET photo_status = 'valid' WHERE id = ?`, [reportId]);
+            await processPhotoAuthenticity(row.id, buffer, db);
+        } catch {
+            // Unavailable evidence can be retried at the next startup.
+        }
     }
 }
 
-/**
- * Backfill otomatis: Menghitung hash untuk foto-foto lama yang belum memiliki hash.
- * Dijalankan saat server start tanpa menghambat API.
- * @param {object} db 
- */
-function backfillOldPhotos(db) {
-    if (!db) return;
-    const query = `
-        SELECT id, photo_path 
-        FROM reports 
-        WHERE (image_hash IS NULL OR image_hash = '') AND photo_path IS NOT NULL AND photo_path != '' AND photo_path != '-'
-        LIMIT 20
-    `;
-
-    db.all(query, [], async (err, rows) => {
-        if (err || !rows || rows.length === 0) return;
-        console.log(`[PhotoAudit] Memeriksa ${rows.length} foto lama untuk di-indeks hash...`);
-
-        for (const row of rows) {
-            try {
-                // Download buffer gambar dari Cloudinary URL
-                const response = await fetch(row.photo_path);
-                if (!response.ok) continue;
-                const arrayBuffer = await response.arrayBuffer();
-                const buffer = Buffer.from(arrayBuffer);
-
-                const hash = await calculateDHash(buffer);
-                if (hash) {
-                    db.run(
-                        `UPDATE reports SET image_hash = ?, photo_status = COALESCE(photo_status, 'valid') WHERE id = ?`,
-                        [hash, row.id]
-                    );
-                }
-            } catch (fetchErr) {
-                // Lewati foto lama jika gagal di-fetch
-            }
-        }
-    });
-}
-
-module.exports = {
-    calculateDHash,
-    hammingDistance,
-    processPhotoAuthenticity,
-    backfillOldPhotos
-};
+module.exports = { calculateDHash, hammingDistance, processPhotoAuthenticity, backfillOldPhotos };

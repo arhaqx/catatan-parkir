@@ -53,7 +53,10 @@ function validateReportPayload(payload) {
   }
 
   const sanitizedOfficer = officer_name && typeof officer_name === 'string' ? officer_name.trim() : 'Ucup';
-  const sanitizedNotes = notes && typeof notes === 'string' ? notes.trim() : null;
+  const sanitizedNotes = typeof notes === 'string' ? notes.trim() : '';
+  if (!sanitizedNotes) {
+    return { isValid: false, error: 'Isi catatan kondisi parkir.' };
+  }
 
   return {
     isValid: true,

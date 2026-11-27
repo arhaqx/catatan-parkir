@@ -10,7 +10,7 @@ servers:
   - url: http://localhost:3001/api
     description: Local Development Server
 paths:
-  /:
+  /health:
     get:
       summary: Health check status server
       responses:
@@ -33,12 +33,62 @@ paths:
           description: Daftar laporan berhasil diambil
     post:
       summary: Menyimpan laporan baru
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [date, total_motorcycles, notes, photo]
+              properties:
+                date: { type: string, format: date }
+                total_motorcycles: { type: integer, minimum: 0, maximum: 1000 }
+                officer_name: { type: string, default: Ucup }
+                notes:
+                  type: string
+                  description: Catatan kondisi parkir dengan isi selain spasi.
+                photo:
+                  type: string
+                  format: binary
+                  description: Foto lapangan berukuran maksimal 10 MB.
       responses:
         '201':
           description: Laporan berhasil dibuat
+        '400':
+          description: Isian wajib kosong atau foto tidak dapat dibaca
+        '413':
+          description: Foto melebihi 10 MB
   /reports/summary:
     get:
       summary: Agregasi analitik statistik parkir
       responses:
         '200':
           description: Ringkasan metrik analitik berhasil dihitung
+  /reports/export:
+    get:
+      summary: Mengunduh rekap Excel sesuai periode
+      parameters:
+        - { name: startDate, in: query, schema: { type: string, format: date } }
+        - { name: endDate, in: query, schema: { type: string, format: date } }
+      responses:
+        '200':
+          description: Berkas Excel
+          content:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema: { type: string, format: binary }
+  /reports/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: integer } }
+    get:
+      summary: Mengambil laporan berdasarkan ID
+      responses:
+        '200': { description: Detail laporan }
+        '404': { description: Laporan tidak ditemukan }
+    delete:
+      summary: Menghapus laporan dengan PIN admin
+      parameters:
+        - { name: X-Admin-Pin, in: header, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Laporan dihapus }
+        '403': { description: PIN salah atau belum diisi }
+        '404': { description: Laporan tidak ditemukan }

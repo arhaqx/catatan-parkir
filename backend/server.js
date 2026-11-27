@@ -1,8 +1,7 @@
 require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
-const path = require('path');
-const db = require('./database'); // Initialize database
+const { uploadDir } = require('./utils/localPhotos');
 const reportsRoutes = require('./routes/reports');
 const logger = require('./utils/logger');
 
@@ -14,13 +13,13 @@ app.use(cors());
 app.use(express.json());
 
 // Serve static files from 'uploads' directory (for local fallback)
-app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
+app.use(['/uploads', '/api/uploads'], express.static(uploadDir));
 
 // Routes
 app.use('/api/reports', reportsRoutes);
 
 // Health check route
-app.get('/', (req, res) => {
+app.get(['/', '/api/health'], (req, res) => {
     res.json({
         status: 'online',
         message: 'Factory Parking Management API is running perfectly!',
